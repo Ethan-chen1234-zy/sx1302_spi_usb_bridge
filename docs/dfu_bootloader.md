@@ -1,203 +1,151 @@
-# USB DFU 进入原理与 L432 优化思路
+# USB DFU：原始方案与 L432 修复方案
 
-本文说明本工程（原 STM32L412）如何通过软件进入片内 USB DFU，以及迁移到 STM32L432 时的修改与优化建议。
+本文只描述 **DFU 进入机制**：原始怎么做、L432 上出了什么问题、怎么修。  
+文件级改动清单见 `docs/l432_migration_changelog.md`。
 
 相关代码：
 
-- `Project/COM/com_usb.c` — 协议命令 `REQ_BOOTLOADER_MODE`
-- `Project/device.c` — `device__set_bootloader` / `device__check_bootloader` / `device__jump_bootloader`
-- `Core/Startup/startup_stm32l412k8tx.s` — `Reset_Handler` 中 `@CUSTOM_SEMTECH` 调用
-- 工程宏：`END_SRAM_ADDR`（`.cproject`，当前为 `0x20009FF0`）
+- `Project/COM/com_usb.c` — `REQ_BOOTLOADER_MODE`
+- `Project/device.c` — `set` / `check` / `jump` bootloader
+- `Core/Startup/startup_stm32l432kbux.s` — `Reset_Handler` 首行检查
+- `STM32L432KBUX_FLASH.ld` — `BOOTFLAG` 保留区
+- `.cproject` — `END_SRAM_ADDR`
 
-主机烧录示例：
+烧录示例：
 
 ```bash
-sudo dfu-util -a 0 -s 0x08000000:leave -t 0 -D fwm_XXXX.bin
+# 先进 DFU，再刷应用
+dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D CoreCell_USB.bin
 ```
 
 ---
 
-## 1. 设计目标
+## 1. 原始方案（L412，Semtech 原设计）
 
-不依赖 BOOT0 引脚，由主机经 USB VCP 发命令，让 MCU 进入 ST 出厂 **System Memory USB DFU**，以便远程升级固件。
+### 1.1 目标
 
-关键约束：
+不依赖 BOOT0，主机经 USB CDC 发命令，让 MCU 进入片内 **System Memory USB DFU**，实现远程升级。
 
-- FreeRTOS / USB / 中断运行中直接跳转 ROM 不稳定 → 采用 **写标志 + 软复位 + 复位后最早检查再跳转**。
-- 软复位后 **SRAM 内容通常保留**，可用魔术字跨复位传递意图。
-
----
-
-## 2. 当前 L412 DFU 原理
-
-### 2.1 总体流程
+### 1.2 流程
 
 ```text
-Host 发送 REQ_BOOTLOADER_MODE (0x02)
-    → 固件回 ACK_BOOTLOADER_MODE (0x42)
-    → 延时约 200ms（保证 ACK 经 USB 发出）
-    → device__set_bootloader():
-          在 END_SRAM_ADDR 写入 0xDEADBEEF
-          NVIC_SystemReset()
-    → 软复位，应用从 Flash 重新启动，SRAM 标志仍在
-    → Reset_Handler 第一件事: device__check_bootloader()
-          若标志匹配 → 清标志 → device__jump_bootloader()
-          否则 → 正常拷贝 .data / 清 .bss → main
-    → jump: 重映射 System Memory，跳到 0x1FFF0000
-    → 枚举为 USB DFU（常见 VID:PID = 0483:df11）
-    → 主机 dfu-util 烧写用户 Flash @ 0x08000000
+Host: REQ_BOOTLOADER_MODE (0x02)
+  → 固件 ACK (0x42)
+  → 延时 ~200ms（确保 ACK 发出）
+  → 在 END_SRAM_ADDR 写入 0xDEADBEEF
+  → NVIC_SystemReset()
+  → Reset_Handler 最先调用 device__check_bootloader()
+       匹配 → 清标志 → 跳 System Memory 0x1FFF0000
+       否则 → 正常启动应用
+  → 主机枚举到 0483:df11，用 dfu-util 写 0x08000000
 ```
 
-### 2.2 协议侧
+### 1.3 关键参数（L412）
 
-| 方向 | 命令 | 值 |
-|------|------|-----|
-| 请求 | `ORDER_ID__REQ_BOOTLOADER_MODE` | `0x02` |
-| 应答 | `ORDER_ID__ACK_BOOTLOADER_MODE` | `0x42` |
+| 项 | 值 |
+|----|-----|
+| MCU | STM32L412K8Tx |
+| RAM | 40 KB，末地址约 `0x2000A000` |
+| `END_SRAM_ADDR` | `0x20009FF0` |
+| 魔术字 | `0xDEADBEEF` |
+| 跳转基址 | `0x1FFF0000` |
+| 协议 | 请求 `0x02` / 应答 `0x42`（不变） |
 
-实现要点（`com_usb.c`）：先 `prepare_ack`，再 `vTaskDelay(200)`，最后才 `device__set_bootloader()`，避免主机收不到 ACK。
+### 1.4 原始跳转要点
 
-### 2.3 SRAM 魔术字
+1. `HAL_RCC_DeInit()`，关 SysTick  
+2. `__disable_irq()`  
+3. `__HAL_SYSCFG_REMAPMEMORY_SYSTEMFLASH()`  
+4. 取 `0x1FFF0000` 的 MSP 与 Reset 向量并跳转  
 
-| 项 | 当前值（L412） |
-|----|----------------|
-| 魔术字 `GO_TO_BOOT_VALUE` | `0xDEADBEEF` |
-| 存放地址 `END_SRAM_ADDR` | `0x20009FF0` |
+### 1.5 原始局限
 
-L412 连续可见 SRAM：
-
-| 区域 | 映射 | 大小 |
-|------|------|------|
-| SRAM1 | `0x20000000` 起 | 32 KB |
-| SRAM2（别名） | `0x20008000`～`0x20009FFF` | 8 KB |
-| 合计 | 至约 `0x2000A000` | 40 KB |
-
-因此 `0x20009FF0` 落在 **SRAM2 别名区末尾**（连续 40KB 映射的最后几个字）。
-
-写标志：
-
-```c
-*( ( unsigned long* ) END_SRAM_ADDR ) = GO_TO_BOOT_VALUE;
-NVIC_SystemReset();
-```
-
-读标志（须在 `Reset_Handler` 最早执行）：
-
-```c
-if ( *(END_SRAM_ADDR) == GO_TO_BOOT_VALUE ) {
-    *(END_SRAM_ADDR) = 0;   // 防止 DFU 退出后再复位又进 DFU
-    device__jump_bootloader();
-}
-```
-
-### 2.4 为何必须在 Reset_Handler 最先检查
-
-`startup_*.s` 中：
-
-```asm
-Reset_Handler:
-  bl  device__check_bootloader   @ @CUSTOM_SEMTECH
-  ldr sp, =_estack
-  ; 然后才 CopyDataInit / FillZerobss / main
-```
-
-原因：
-
-1. 若先清 `.bss` 或大量用栈，可能破坏标志。
-2. 若先跑 RTOS/USB，再跳 ROM，外设状态不干净。
-3. CubeMX 再生成 startup 时容易丢掉该调用，升级通道会失效 —— 改代码后必须回归验证 boot 命令。
-
-### 2.5 跳转到 System Memory DFU
-
-`device__jump_bootloader()`（`STM32L4`）：
-
-1. `HAL_RCC_DeInit()`，关闭 SysTick
-2. `__disable_irq()` + `DSB`/`ISB`
-3. `__HAL_SYSCFG_REMAPMEMORY_SYSTEMFLASH()`
-4. 从 `0x1FFF0000` 取 MSP，从 `0x1FFF0004` 取 Reset 向量并跳转
-
-进入的是芯片出厂 bootloader（见 ST AN2606），不是本工程自写的 IAP。
-
-### 2.6 当前实现的局限
-
-`0x20009FF0` 靠近链接脚本 `_estack`（栈顶），与默认栈保留区重叠。L412 上依赖“复位后立刻读”才能稳定；应用变大或换芯片后风险更高。
+标志地址紧贴 `_estack`（约 16 字节）。依赖“复位后立刻读”才能勉强可用；换更大 RAM 的芯片后，栈更容易踩坏标志。
 
 ---
 
-## 3. L432 迁移与优化思路
+## 2. L432 上的问题（为何原方案直接搬会失败）
 
-原理不变：**魔术字 + 软复位 + 最早检查 + 跳 `0x1FFF0000`**。  
-协议命令无需改，便于主机工具兼容。
+芯片换成 **STM32L432KBUx**（128KB Flash / 64KB RAM）后，若只改芯片宏、把 `END_SRAM_ADDR` 改成 `0x2000FFF0`、仍把整段 64KB 当普通 RAM：
 
-### 3.1 L432 内存差异（STM32L432KBU6）
+| 现象 | 含义 |
+|------|------|
+| PING / BOOT 有 ACK | 协议与 `set_bootloader` 正常 |
+| COM 口不消失 | 复位后**没有**留在 DFU，又跑回应用 |
 
-| 项 | L412K8 | L432KB |
-|----|--------|--------|
-| Flash | 64 KB | 128 KB |
-| SRAM 合计 | 40 KB | 64 KB |
-| SRAM1 | 32 KB @ `0x20000000` | 48 KB @ `0x20000000` |
-| SRAM2 别名 | 8 KB @ `0x20008000` | 16 KB @ `0x2000C000` |
-| 连续 RAM 末 | ~`0x2000A000` | ~`0x20010000` |
+根因有两层：
 
-L432 上若仍把标志放在“连续 RAM 末尾”，映射上仍落在 **SRAM2 别名末尾**（例如建议 `0x2000FFF0`）。
+1. **栈覆盖魔术字**  
+   `_estack=0x20010000` 与 `END_SRAM_ADDR=0x2000FFF0` 只隔 16 字节。  
+   `device__check_bootloader()`（O0）入口压栈即可把 `0xDEADBEEF` 盖掉。
 
-> 注意：仅把旧固件（`END_SRAM_ADDR=0x20009FF0`）烧到 L432 时，该地址仍在 SRAM1 合法范围内，写/读同一地址理论上标志机制仍可能工作。同事遇到的升级失败，更应优先怀疑 **未按 L432 完整移植工程**（宏、linker、startup），而不是“L432 不能用 RAM 标志”。
+2. **跳转 ROM 不完整**  
+   早期访问 SYSCFG 未确保时钟；跳转前一直关中断。  
+   ROM DFU 可能起不来或立刻退回 Flash 应用。
 
-### 3.2 必须修改项
+同事用未移植的 L412 固件上 L432，也常表现为“RAM 标志升级失效”，本质是工程未按 L432 完整适配，而不是 L432 不能用 RAM 标志。
 
-1. 工程目标改为 `STM32L432KBUx`，编译宏 `STM32L432xx`
-2. 链接脚本：`FLASH = 128K`，`RAM = 64K`，`_estack` 对齐新 RAM 末
-3. 使用 L432 对应 `startup_*.s`，并保留 `@CUSTOM_SEMTECH` 的 `device__check_bootloader` 调用
-4. `END_SRAM_ADDR` 改为接近新 RAM 末（建议 `0x2000FFF0`），与 linker 一致
-5. 跳转地址：L4 仍可用 `0x1FFF0000`（移植后用 `dfu-util -l` 实测）
+---
 
-### 3.3 推荐优化：末尾保留区专放标志
+## 3. 修复方案（仍沿用原流程骨架）
 
-优化重点不是“必须用 SRAM2 才特殊”，而是：
+**不改协议、不改魔术字、不改跳转基址。**  
+只修内存布局与跳转实现。
 
-**在链接脚本中把连续 RAM 末尾划出很小一块专用区（通常 4～16 字节），专门存放 boot 标志，避免与栈 / `.bss` 争用。**
+### 3.1 流程（修复后）
 
-示意：
+与原始相同，增加加固点：
 
 ```text
-0x20000000  ----------------  SRAM1 ...
-0x2000C000  ----------------  SRAM2 别名开始
+写标志 → __DSB() → 软复位
+  → Reset_Handler: check（标志在 BOOTFLAG，不被栈踩）
+  → jump:
+       HAL_RCC_DeInit / 关 SysTick
+       清 NVIC
+       打开 SYSCFG 时钟 → Remap
+       __enable_irq() → 跳 0x1FFF0000
+```
+
+### 3.2 修复要点
+
+| 项 | 修复做法 |
+|----|----------|
+| 标志地址 | 仍用 `END_SRAM_ADDR=0x2000FFF0` |
+| RAM 布局 | `RAM = 64K-16`，`_estack=0x2000FFF0`；末 16 字节独立 `BOOTFLAG` |
+| 写/清标志 | 增加 `__DSB()` |
+| 跳转 | 开 SYSCFG 钟、清 NVIC、跳转前 `__enable_irq()` |
+| 检查时机 | 仍在 `Reset_Handler` 最先执行（与原始一致） |
+
+### 3.3 内存示意
+
+```text
+0x20000000  ---- RAM（应用 .data/.bss/堆栈）
                  ...
-0x2000FFF0  ----  boot_flag (4 bytes, NOLOAD 保留)
-0x20010000  ----  _estack / RAM 结束
+0x2000FFF0  ---- _estack（栈顶，向下增长）
+0x2000FFF0  ---- BOOTFLAG 起（16 字节，NOLOAD，放 0xDEADBEEF）
+0x20010000  ---- 物理 RAM 结束
 ```
 
-建议一并做的加固：
+### 3.4 验证结论（已实测）
 
-| 项 | 说明 |
-|----|------|
-| 写标志后 `__DSB()` 再复位 | 保证写入完成 |
-| 清标志后 `__DSB()` 再跳转 | 避免写缓冲未完成 |
-| 保留现有 ACK + 短延时 | 主机侧体验更好 |
-| 回归测试 | 每次发版必须测 `REQ_BOOTLOADER_MODE` → DFU → 再烧回应用 |
+- Windows：`test_dfu_windows.ps1` → COM 消失 → `dfu-util` 刷写 → leave 回应用 → 可再次进 DFU  
+- 树莓派 3：`util_boot` → `dfu-util` 刷写 → `/dev/ttyACM0` 恢复  
 
-### 3.4 不建议改动的部分
-
-- 主机协议命令字与帧格式
-- 魔术字 `0xDEADBEEF`（无强制理由不必改）
-- 依赖 BOOT0 硬件进 DFU 作为唯一升级手段（板级未必引出，无法远程）
+固件版本字符串现为 `01.00.01`（便于确认已烧新固件）；`sx1302_hal` 若仍期望 `01.00.00` 仅告警，不影响进 DFU。
 
 ---
 
-## 4. 验证清单
+## 4. 明确不改的部分
 
-- [ ] `REQ_BOOTLOADER_MODE` 能收到 ACK
-- [ ] 复位后 USB 从 CDC 变为 DFU 设备（`dfu-util -l`）
-- [ ] 能成功下载 bin 到 `0x08000000` 并以 `:leave` 退出
-- [ ] 新固件启动后 PING 版本正确
-- [ ] 再次发 boot 命令仍能进 DFU（通道未因改代码丢失）
-- [ ] Cube 再生成后确认 startup 仍含 `device__check_bootloader`
+- 主机命令 `0x02` / `0x42` 与帧格式  
+- 魔术字 `0xDEADBEEF`  
+- System Memory 基址 `0x1FFF0000`  
+- “写标志 + 软复位 + 最早检查”整体策略  
 
 ---
 
 ## 5. 参考
 
-- 本仓库 `PROTOCOL.md` — §5 REQ_BOOTLOADER_MODE
-- 本仓库 `readme.md` — Boot mode 注意事项
-- ST AN2606 — System memory boot mode
-- ST AN3156 — USB DFU protocol in bootloader
+- `docs/l432_migration_changelog.md` — 本次文件改动明细  
+- `PROTOCOL.md` §5  
+- ST AN2606 / AN3156  

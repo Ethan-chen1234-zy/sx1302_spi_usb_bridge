@@ -109,7 +109,7 @@ void device__init( void )
  */
 void __attribute__( ( optimize( "O0" ) ) ) device__check_bootloader( void )
 {
-    // Read flag value at the end of sram
+    // Read flag value at the end of sram (BOOTFLAG region, outside stack)
     uint32_t boot_value = *( ( unsigned long* ) END_SRAM_ADDR );
 
     // Check if it's required to jump to bootloader
@@ -117,6 +117,7 @@ void __attribute__( ( optimize( "O0" ) ) ) device__check_bootloader( void )
     {
         // Clear flag init bootloader mode
         *( ( unsigned long* ) END_SRAM_ADDR ) = 0;
+        __DSB( );
         device__jump_bootloader( );
     }
 }
@@ -138,7 +139,8 @@ void __attribute__( ( optimize( "O0" ) ) ) device__set_bootloader( void )
     // !! Check that device__check_bootloader is called first thing in the Reset_Handler !!
     // ------------------------------------------------------------------------------------
 
-    *( ( unsigned long* ) END_SRAM_ADDR ) = GO_TO_BOOT_VALUE;  // End of RAM
+    *( ( unsigned long* ) END_SRAM_ADDR ) = GO_TO_BOOT_VALUE;  // BOOTFLAG @ END_SRAM_ADDR
+    __DSB( );
     NVIC_SystemReset( );
 }
 
@@ -146,37 +148,53 @@ void __attribute__( ( optimize( "O0" ) ) ) device__set_bootloader( void )
  * @brief Jump to bootloader
  *
  * Note: if an os is running, a reset is required before and it need to be called right away.
+ * Must be safe to call from Reset_Handler (before SystemInit / HAL_Init).
  */
 void __attribute__( ( optimize( "O0" ) ) ) device__jump_bootloader( void )
 {
-    uint32_t jump_addr = 0;
+    typedef void ( *pFunction )( void );
+    pFunction JumpToBootloader;
+    uint32_t i;
 
 #if defined( STM32L4 )
-    jump_addr = 0x1FFF0000;
+    const uint32_t jump_addr = 0x1FFF0000U;
 #else
 #error "jump addr is not define for this chip"
 #endif
 
-    typedef void ( *pFunction )( void );
-    pFunction JumpToApplication;
+    /* Reset clock tree to default without relying on full HAL bring-up */
     HAL_RCC_DeInit( );
+
     SysTick->CTRL = 0;
     SysTick->LOAD = 0;
     SysTick->VAL  = 0;
 
-    // Step: Disable all interrupts
-    __disable_irq( );
-    // ARM Cortex-M Programming Guide to Memory Barrier Instructions.
+    /* Disable and clear all NVIC enables/pendings left from previous run */
+    for( i = 0; i < 8U; i++ )
+    {
+        NVIC->ICER[i] = 0xFFFFFFFFu;
+        NVIC->ICPR[i] = 0xFFFFFFFFu;
+    }
+
+    /* SYSCFG clock must be on before MEMRMP access (critical on L4 early boot) */
+    __HAL_RCC_SYSCFG_CLK_ENABLE( );
     __DSB( );
+
     __HAL_SYSCFG_REMAPMEMORY_SYSTEMFLASH( );
-    // Remap is not visible at once. Execute some unrelated command!
     __DSB( );
     __ISB( );
-    JumpToApplication = ( void ( * )( void ) )( *( ( uint32_t* ) ( jump_addr + 4 ) ) );
 
-    // Initialize user application's Stack Pointer
+    JumpToBootloader = ( pFunction )( *( ( uint32_t* ) ( jump_addr + 4U ) ) );
+
     __set_MSP( *( __IO uint32_t* ) jump_addr );
-    JumpToApplication( );
+
+    /* ROM bootloader expects interrupts globally unmasked */
+    __enable_irq( );
+    JumpToBootloader( );
+
+    while( 1 )
+    {
+    }
 }
 
 /**
