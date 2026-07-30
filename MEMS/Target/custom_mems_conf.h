@@ -4,7 +4,9 @@
  * @author  MEMS Application Team
  * @version V7.0.0
  * @date    24-June-2019
- * @brief   This file contains definitions of the MEMS components bus interfaces for custom boards 
+ * @brief   MEMS board bus interface aliases (I2C via custom_bus).
+ *          Temperature sensing uses STTS22H in temperature_task.c directly;
+ *          the former STTS751 component binding was removed.
  ******************************************************************************
  * @attention
  *
@@ -35,13 +37,6 @@ extern "C" {
 /* USER CODE BEGIN 1 */
 
 /* USER CODE END 1 */
-
-#define USE_CUSTOM_ENV_SENSOR_STTS751_0           1U
-
-#define CUSTOM_STTS751_0_I2C_Init BSP_I2C1_Init
-#define CUSTOM_STTS751_0_I2C_DeInit BSP_I2C1_DeInit
-#define CUSTOM_STTS751_0_I2C_ReadReg BSP_I2C1_ReadReg
-#define CUSTOM_STTS751_0_I2C_WriteReg BSP_I2C1_WriteReg
 
 #ifdef __cplusplus
 }

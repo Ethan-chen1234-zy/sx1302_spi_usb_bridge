@@ -1,7 +1,12 @@
 /*!
  * \file      temperature_task.c
  *
- * \brief
+ * \brief     Temperature task for STTS22H (I2C)
+ *
+ * Control flow matches the original STTS751 task:
+ *   init/probe retry → on success period 30s → on fail clear status and re-init;
+ *   after >10 consecutive init failures, park task with portMAX_DELAY.
+ * Only the on-bus device access (address / registers / conversion) changed.
  *
  * Revised BSD License
  * Copyright Semtech Corporation 2019. All rights reserved.
@@ -37,86 +42,161 @@
 #include "FreeRTOS.h"
 #include "task.h"
 
-#include "stts751.h"
-#include "custom_mems_conf.h"
+#include "custom_bus.h"
 
 /* -------------------------------------------------------------------------- */
 /* --- CONSTANTS, TYPES, ENUMS & STRUCTS ------------------------------------ */
 #define TEMPERATURE_GET_PERIOD_MS ( 30000 )
-#define ST_TS751_ADDR1 ( 0x72 )
-#define ST_TS751_ADDR2 ( 0x76 )
 
-/* -------------------------------------------------------------------------- */
-/* --- MACROS --------------------------------------------------------------- */
+/* STTS22H: Addr pin to GND → 8-bit write address 0x7E */
+#define STTS22H_I2C_ADDR ( 0x7E )
+
+#define STTS22H_REG_WHOAMI     ( 0x01 )
+#define STTS22H_REG_CTRL       ( 0x04 )
+#define STTS22H_REG_STATUS     ( 0x05 )
+#define STTS22H_REG_TEMP_L_OUT ( 0x06 )
+
+#define STTS22H_WHOAMI_VALUE ( 0xA0 )
+
+#define STTS22H_CTRL_IF_ADD_INC   ( 1u << 3 )
+#define STTS22H_CTRL_TIME_OUT_DIS ( 1u << 1 )
+#define STTS22H_CTRL_ONE_SHOT     ( 1u << 0 )
+
+#define STTS22H_STATUS_BUSY ( 1u << 0 )
+
+#define STTS22H_CONV_TIMEOUT_MS   ( 100 )
+#define STTS22H_ONESHOT_SETTLE_MS ( 2 )
 
 /* -------------------------------------------------------------------------- */
 /* --- VARIABLES ------------------------------------------------------------ */
-static STTS751_Object_t stts751;
-static float            temperature        = 0.0;
-static bool             temperature_status = false;
+static float temperature        = 0.0f;
+static bool  temperature_status = false;
+static bool  i2c_ready          = false;
 
 /* -------------------------------------------------------------------------- */
-/* ---  FUNCTIONS DECLARATION ----------------------------------------------- */
+/* --- PRIVATE FUNCTIONS ---------------------------------------------------- */
+
+static bool stts22h_bus_init( void )
+{
+    if( i2c_ready == true )
+    {
+        return true;
+    }
+
+    if( BSP_I2C1_Init( ) != BSP_ERROR_NONE )
+    {
+        return false;
+    }
+
+    i2c_ready = true;
+    return true;
+}
+
+static bool stts22h_check_id( void )
+{
+    uint8_t whoami = 0;
+
+    if( BSP_I2C1_ReadReg( STTS22H_I2C_ADDR, STTS22H_REG_WHOAMI, &whoami, 1 ) != BSP_ERROR_NONE )
+    {
+        return false;
+    }
+
+    return ( whoami == STTS22H_WHOAMI_VALUE );
+}
 
 /**
- * @brief Temperature task, manage init and periodic read of ST TS751 temperature sensor
+ * @brief Trigger one-shot conversion and read temperature in °C
+ *        (replaces STTS751_TEMP_Enable + STTS751_TEMP_GetTemperature)
+ */
+static bool stts22h_read_temperature_celsius( float* value )
+{
+    uint8_t ctrl;
+    uint8_t status = STTS22H_STATUS_BUSY;
+    uint8_t raw[2];
+    int16_t raw_temp;
+    uint8_t wait_ms;
+
+    /* Power-down before starting a new one-shot (datasheet operating-mode note) */
+    ctrl = 0;
+    if( BSP_I2C1_WriteReg( STTS22H_I2C_ADDR, STTS22H_REG_CTRL, &ctrl, 1 ) != BSP_ERROR_NONE )
+    {
+        return false;
+    }
+
+    /* IF_ADD_INC + disable SMBus timeout + one-shot */
+    ctrl = ( uint8_t )( STTS22H_CTRL_IF_ADD_INC | STTS22H_CTRL_TIME_OUT_DIS | STTS22H_CTRL_ONE_SHOT );
+    if( BSP_I2C1_WriteReg( STTS22H_I2C_ADDR, STTS22H_REG_CTRL, &ctrl, 1 ) != BSP_ERROR_NONE )
+    {
+        return false;
+    }
+
+    /* Allow BUSY to assert before first STATUS poll */
+    vTaskDelay( pdMS_TO_TICKS( STTS22H_ONESHOT_SETTLE_MS ) );
+
+    for( wait_ms = 0; wait_ms < STTS22H_CONV_TIMEOUT_MS; wait_ms++ )
+    {
+        if( BSP_I2C1_ReadReg( STTS22H_I2C_ADDR, STTS22H_REG_STATUS, &status, 1 ) != BSP_ERROR_NONE )
+        {
+            return false;
+        }
+        if( ( status & STTS22H_STATUS_BUSY ) == 0 )
+        {
+            break;
+        }
+        vTaskDelay( pdMS_TO_TICKS( 1 ) );
+    }
+
+    if( ( status & STTS22H_STATUS_BUSY ) != 0 )
+    {
+        return false;
+    }
+
+    /* TEMP_L_OUT then TEMP_H_OUT (auto-increment), 16-bit two's complement / 100 */
+    if( BSP_I2C1_ReadReg( STTS22H_I2C_ADDR, STTS22H_REG_TEMP_L_OUT, raw, 2 ) != BSP_ERROR_NONE )
+    {
+        return false;
+    }
+
+    raw_temp = ( int16_t )( ( ( uint16_t ) raw[1] << 8 ) | raw[0] );
+    *value   = ( float ) raw_temp / 100.0f;
+    return true;
+}
+
+/* -------------------------------------------------------------------------- */
+/* --- PUBLIC FUNCTIONS ----------------------------------------------------- */
+
+/**
+ * @brief Temperature task, manage init and periodic read of STTS22H
+ *
+ * Same state machine as original STTS751 task.
  *
  * @param argument not use
  */
 void temperature_task__start( void* argument )
 {
-    UNUSED( argument );  // Task withtout argument - avoid warning
+    UNUSED( argument );  // Task without argument - avoid warning
 
     uint8_t count_fail = 0;
-
-    STTS751_IO_t cfg_stts751 = {
-        .Init     = CUSTOM_STTS751_0_I2C_Init,
-        .DeInit   = CUSTOM_STTS751_0_I2C_DeInit,
-        .BusType  = 0,  // I2C
-        .Address  = ST_TS751_ADDR1,
-        .WriteReg = CUSTOM_STTS751_0_I2C_WriteReg,
-        .ReadReg  = CUSTOM_STTS751_0_I2C_ReadReg,
-        .GetTick  = NULL,
-    };
 
     temperature_status = false;
     for( ;; )
     {
         if( temperature_status == false )
         {
-            //  Try the 2 temperature sensor reference
-            if( cfg_stts751.Address == ST_TS751_ADDR2 )
-            {
-                cfg_stts751.Address = ST_TS751_ADDR1;
-            }
-            else
-            {
-                cfg_stts751.Address = ST_TS751_ADDR2;
-            }
+            bool status = true;
 
-            if( STTS751_RegisterBusIO( &stts751, &cfg_stts751 ) != STTS751_OK )
-            {
-                Error_Handler( );
-            }
-            bool    status = true;
-            uint8_t id     = 0;
-
-            if( ( status == true ) && ( STTS751_Init( &stts751 ) != STTS751_OK ) )
+            /* Original: alternate 0x72/0x76. STTS22H has single Addr=GND address. */
+            if( ( status == true ) && ( stts22h_bus_init( ) == false ) )
             {
                 status = false;
             }
 
-            if( ( status == true ) && ( STTS751_ReadID( &stts751, &id ) != STTS751_OK ) )
+            if( ( status == true ) && ( stts22h_check_id( ) == false ) )
             {
                 status = false;
             }
 
-            if( ( status == true ) && ( STTS751_TEMP_Enable( &stts751 ) != STTS751_OK ) )
-            {
-                status = false;
-            }
-
-            if( ( status == true ) && ( STTS751_TEMP_GetTemperature( &stts751, &temperature ) != STTS751_OK ) )
+            if( ( status == true ) && ( stts22h_read_temperature_celsius( &temperature ) == false ) )
             {
                 status = false;
             }
@@ -139,7 +219,7 @@ void temperature_task__start( void* argument )
             }
             else
             {
-                // succed to read temperature
+                // succeed to read temperature
                 count_fail = 0;
                 vTaskDelay( pdMS_TO_TICKS( TEMPERATURE_GET_PERIOD_MS ) );
             }
@@ -147,7 +227,7 @@ void temperature_task__start( void* argument )
         else
         {
             // init is ok, periodic read
-            if( STTS751_TEMP_GetTemperature( &stts751, &temperature ) != STTS751_OK )
+            if( stts22h_read_temperature_celsius( &temperature ) == false )
             {
                 temperature_status = false;
             }
@@ -173,7 +253,5 @@ bool temperature_task__get_temperature_celsius( float* value )
 
     return temperature_status;
 }
-/* -------------------------------------------------------------------------- */
-/* --- PRIVATE FUNCTIONS DEFINITION ----------------------------------------- */
 
 /* --- EOF ------------------------------------------------------------------ */

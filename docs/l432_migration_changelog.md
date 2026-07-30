@@ -35,7 +35,7 @@
 9. 清理冗余临时文件，整理文档
 ```
 
-**未在本次完成**：温度传感器 STTS751 → STTS22H（见 `docs/temperature_sensor.md`）。
+**未在本次完成**：温度传感器 STTS751 → STTS22H（已另做，见 `docs/stts22h_migration_changelog.md` / `docs/temperature_sensor.md`）。
 
 ---
 
